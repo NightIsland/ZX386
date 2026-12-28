@@ -1,0 +1,133 @@
+diff --git a/tests/Makefile b/tests/Makefile
+index 61ad551..ce7b7c0 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -11,9 +11,10 @@ VERILATOR := verilator
+ # replace the inline mul/div and bus/prefetch code in z386.sv.
+ # Currently z386.sv uses inline code; uncomment modules below when integrating.
+ RTL_SRCS := $(Z386_DIR)/z386_pkg.sv $(Z386_DIR)/z386.sv $(Z386_DIR)/decoder.sv \
+-			$(Z386_DIR)/alu.sv $(Z386_DIR)/biu.sv $(Z386_DIR)/prefetch.sv \
+-			$(Z386_DIR)/paging_unit.sv $(Z386_DIR)/paging_tlb.sv $(Z386_DIR)/paging_walker.sv \
+-			$(Z386_DIR)/l1_cache.sv $(Z386_DIR)/l1_icache.sv \
++			$(Z386_DIR)/alu.sv $(Z386_DIR)/biu.sv $(Z386_DIR)/prefetch.sv $(Z386_DIR)/prefetch_ls.sv \
++			$(Z386_DIR)/paging_unit.sv $(Z386_DIR)/paging_tlb.sv $(Z386_DIR)/paging_tlb_lr.sv $(Z386_DIR)/paging_walker.sv \
++			$(Z386_DIR)/l1_cache.sv $(Z386_DIR)/l1_icache.sv $(Z386_DIR)/l1_icache_nc.sv \
++			$(Z386_DIR)/l1_dcache_nc.sv $(Z386_DIR)/l1_ifetch_nc.sv \
+ 			$(Z386_DIR)/dsp_mul.sv $(Z386_DIR)/protection.sv $(Z386_DIR)/segmentation_unit.sv
+ # Optional modules (not yet integrated):
+ # RTL_SRCS += $(Z386_DIR)/muldiv.sv $(Z386_DIR)/bus_prefetch.sv
+@@ -50,17 +51,22 @@ build: obj_dir/Vtb_z386 obj_dir/Vtb_protected_mode
+ obj_dir/Vtb_z386: $(RTL_SRCS) $(TB_SRCS) $(CPP_SRCS)
+ 	@echo "Building z386 testbench with Verilator..."
+ 	cp -f ../*.hex .
+-	$(VERILATOR) $(VFLAGS) --top-module tb_z386 $(TB_SRCS) $(RTL_SRCS) $(CPP_SRCS)
++	$(VERILATOR) $(VFLAGS) --top-module tb_z386 $(RTL_SRCS) $(TB_SRCS) $(CPP_SRCS)
+ 	@echo "Build complete: obj_dir/Vtb_z386"
+ 
+ obj_dir/Vtb_protected_mode: $(RTL_SRCS) $(TB_PROT_SRCS) $(CPP_PROT_SRCS)
+ 	@echo "Building protected mode testbench with Verilator..."
+ 	cp -f ../*.hex .
+-	$(VERILATOR) $(VFLAGS) --top-module tb_protected_mode $(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
++	$(VERILATOR) $(VFLAGS) --top-module tb_protected_mode $(RTL_SRCS) $(TB_PROT_SRCS) $(CPP_PROT_SRCS)
+ 	@echo "Build complete: obj_dir/Vtb_protected_mode"
+ 
+ test: test-simple
+ 
++# ZX386: test386 (barotto's 386 test ROM; assemble test386.asm/ with nasm first)
++obj_dir/Vtb_test386: $(RTL_SRCS) tb_test386.sv
++	cp -f ../*.hex .
++	$(VERILATOR) --binary --timing -O3 -j 0 -Wno-fatal -Wno-lint -Wno-style -Wno-UNOPTFLAT -I$(Z386_DIR) --top-module tb_test386 $(RTL_SRCS) tb_test386.sv -o Vtb_test386
++
+ # Run tests
+ test-simple: build
+ 	@echo "Running z386 simple instruction tests..."
+diff --git a/tests/tb_z386.sv b/tests/tb_z386.sv
+index ac9c7b5..f5a2c15 100644
+--- a/tests/tb_z386.sv
++++ b/tests/tb_z386.sv
+@@ -97,6 +97,50 @@ module tb_z386;
+     reg [7:0] read_remaining = 8'd0;
+     reg [7:0] read_index = 8'd0;
+ 
++`ifdef ZX386_SRAM
++    // ZX386: memory cycles go through sram16_ctrl to a 16-bit async SRAM model
++    // that reads and writes this testbench's byte array; I/O stays here.
++    localparam integer SRAM_AW = 23;                  // 8M x 16 = the 16 MB test memory
++    wire [SRAM_AW-1:0] sram_a;
++    wire [15:0] sram_dq_o, sram_dq_i;
++    wire sram_dq_oe, sram_ce_n, sram_oe_n, sram_d1, sram_d2, sram_ub_n, sram_lb_n;
++    wire [31:0] sram_rdata;
++    wire sram_ready, sram_resp;
++    reg  io_resp = 1'b0;
++
++    sram16_ctrl #(.ADDR_BITS(SRAM_AW)) u_sram (
++        .clk(clk), .reset_n(reset_n),
++        .addr(addr), .be(be), .burstcount(burstcount), .wdata(dout), .rdata(sram_rdata),
++        .valid(valid && !io), .ready(sram_ready), .write(write), .resp_valid(sram_resp),
++        .sram_a(sram_a), .sram_dq_o(sram_dq_o), .sram_dq_oe(sram_dq_oe), .sram_dq_i(sram_dq_i),
++        .sram_ce_n(sram_ce_n), .sram_oe_n(sram_oe_n), .sram_we_n_d1(sram_d1), .sram_we_n_d2(sram_d2),
++        .sram_ub_n(sram_ub_n), .sram_lb_n(sram_lb_n));
++
++    // SRAM model on mem[]: ODDR-rebuilt WE#, write on WE# rising.
++    reg sram_q1 = 1'b1, sram_q2 = 1'b1, sram_we_n = 1'b1;
++    always @(posedge clk) begin sram_q1 <= sram_d1; sram_q2 <= sram_d2; end
++    always @(clk) #0.5 sram_we_n = clk ? sram_q1 : sram_q2;
++    always @(posedge sram_we_n) begin
++        if (!sram_lb_n) mem[{sram_a, 1'b0}] = sram_dq_o[7:0];
++        if (!sram_ub_n) mem[{sram_a, 1'b1}] = sram_dq_o[15:8];
++    end
++    assign sram_dq_i = (!sram_oe_n && sram_we_n) ? {mem[{sram_a, 1'b1}], mem[{sram_a, 1'b0}]} : 16'hxxxx;
++
++    always @(*) begin
++        ready      = sram_ready && !io_resp;
++        resp_valid = sram_resp || io_resp;
++        din        = io_resp ? 32'hFFFFFFFF : sram_rdata;
++    end
++
++    always @(posedge clk) begin
++        io_resp <= 1'b0;
++        if (resp_valid) fetch_count <= fetch_count + 1;
++        if (valid && ready && io) begin
++            if (!write) io_resp <= 1'b1;            // I/O reads return 0xFF
++            else if (addr == 30'h0 && dout == 32'h12345678) pass <= 1'b1;
++        end
++    end
++`else
+     // Memory behavior with same-cycle ready/valid accept when idle.
+     always @(posedge clk) begin
+         ready <= !read_active;
+@@ -167,6 +211,8 @@ module tb_z386;
+         end
+     end
+ 
++`endif
++
+     // Build seg_desc_t from flags (same as tb_protected_mode.sv)
+     // flags[15:12] = type, flags[11] = S, flags[10:9] = DPL, flags[8] = P,
+     // flags[7] = D_B, flags[6] = G, flags[5] = A
+@@ -205,15 +251,22 @@ module tb_z386;
+             #1;
+             k = 0;
+             while (k < 64 &&
+-                   (dut.dcache_inst.storeq_count != 0 ||
+-                    dut.dcache_inst.storeq_draining ||
+-                    dut.dcache_inst.mem_valid_r)) begin
++                   dut.dbg_dcache_stores_busy) begin
+                 @(posedge clk);
+                 #1;
+                 k++;
+             end
+             @(posedge clk);
+             #1;
++`ifdef ZX386_SRAM
++            // And let the SRAM controller finish a write still in flight
++            // (it commits when WE# rises, a cycle after the controller goes idle).
++            k = 0;
++            while (k < 16 && (u_sram.state != 2'd0 || !u_sram.ready)) begin
++                @(posedge clk); #1; k++;
++            end
++            @(posedge clk); @(posedge clk); #1;
++`endif
+         end
+     endtask
+ 

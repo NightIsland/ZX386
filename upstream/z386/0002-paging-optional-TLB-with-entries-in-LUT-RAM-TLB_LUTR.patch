@@ -1,0 +1,521 @@
+From a2d99efb7b2b409c0bd5c3634b35b108c53dd02f Mon Sep 17 00:00:00 2001
+From: Ian <456964+NightIsland@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 20:32:48 +0000
+Subject: [PATCH 2/2] paging: optional TLB with entries in LUT RAM (TLB_LUTRAM)
+
+paging_tlb keeps its 32 entries in flip-flops (~1,400) with an 8-to-1
+multiplexer per bit for each of its three lookups (registered, live,
+and the update's in-place match). paging_tlb_lr has the same ports and
+behaviour but keeps each way's tags and translations in small
+distributed RAMs with one write port and an asynchronous read port per
+lookup. Valid bits stay in flip-flops, so reset and CR3 writes still
+clear every entry at once. The never-read accessed bit is not stored.
+
+z386 gets a TLB_LUTRAM parameter (default 0, so nothing changes until
+it is turned on). On Artix-7 with Vivado the paging unit goes from
+2,434 to 1,948 LUTs and loses ~1,400 flip-flops, and the worst path
+through the TLB got faster. Not tried with Quartus/MLABs.
+
+Checked: tests/tb_tlb_equiv.sv runs both TLBs in lockstep on random
+lookups, updates, CR3 flushes and resets (make test-tlb-equiv: 0
+mismatches in 2M cycles each at 7% and 66% hit rates). With
+TLB_LUTRAM=1: test-simple 26/26, test-protected 63/94 with the same
+failures, test386 POST sequence and cycle count identical.
+
+Also: the Verilator lines in tests/Makefile list RTL_SRCS before the
+testbench, so z386_pkg is declared first (Verilator 5.020 failed to
+parse the testbenches otherwise).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01FcmpvtoKU5tLD5RyoG1kSJ
+---
+ paging_tlb_lr.sv                 | 227 +++++++++++++++++++++++++++++++
+ paging_unit.sv                   |  78 +++++++----
+ tests/Makefile                   |  16 ++-
+ tests/dhrystone/run_dhrystone.py |   1 +
+ tests/tb_tlb_equiv.sv            |  55 ++++++++
+ z386.sv                          |   7 +-
+ 6 files changed, 354 insertions(+), 30 deletions(-)
+ create mode 100644 paging_tlb_lr.sv
+ create mode 100644 tests/tb_tlb_equiv.sv
+
+diff --git a/paging_tlb_lr.sv b/paging_tlb_lr.sv
+new file mode 100644
+index 0000000..0273295
+--- /dev/null
++++ b/paging_tlb_lr.sv
+@@ -0,0 +1,227 @@
++//
++// paging_tlb with the entries in distributed (LUT) RAM instead of
++// flip-flops. Selected with z386's TLB_LUTRAM parameter.
++//
++// Same ports and behaviour as paging_tlb: 32 entries, 4 ways x 8 sets, set
++// index VPN[2:0], tag VPN[19:3], PLRU replacement per set, an existing entry
++// for the same VPN is updated in place, and a CR3 write empties the TLB.
++//
++// What changes is the storage. Each way keeps its tags and its translations
++// (PFN, writable, user, dirty) in small RAMs with one write port and an
++// asynchronous read port per lookup (registered lookup, live lookup and the
++// update's in-place match), which Vivado builds from RAM32M LUT RAM (on
++// Artix-7 the paging unit drops from ~2,430 to ~1,950 LUTs and ~1,400
++// flip-flops; not yet tried with Quartus MLABs). The
++// valid bits stay in flip-flops so reset and a CR3 write still clear every
++// entry at once. paging_tlb's flip-flop array needs ~1,400 flip-flops and an
++// 8-to-1 multiplexer per bit per lookup port.
++//
++// The accessed bit is not stored: nothing reads it back from the TLB.
++//
++`timescale 1ns/1ns
++
++module paging_tlb_lr
++    import z386_pkg::*;
++(
++    input               clk,
++    input               reset_n,
++
++    input        [31:0] linear_addr,
++    output reg          hit,
++    output reg   [31:0] physical_addr,
++    output reg          writable,
++    output reg          user,
++    output reg          dirty,
++
++    input        [31:0] linear_addr_live,
++    output reg          live_hit,
++    output reg   [31:0] live_physical_addr,
++    output reg          live_writable,
++    output reg          live_user,
++    output reg          live_dirty,
++
++    input               update_valid,
++    input        [19:0] update_vpn,
++    input        [19:0] update_pfn,
++    input               update_writable,
++    input               update_user,
++    input               update_dirty,
++    input               update_accessed,
++
++    input               invalidate_all
++);
++
++// ---------------------------------------------------------------- storage
++// Per way: tag (VPN[19:3]) and translation {dirty, user, writable, pfn}.
++(* ram_style = "distributed" *) reg [16:0] tag_w0 [0:7];
++(* ram_style = "distributed" *) reg [16:0] tag_w1 [0:7];
++(* ram_style = "distributed" *) reg [16:0] tag_w2 [0:7];
++(* ram_style = "distributed" *) reg [16:0] tag_w3 [0:7];
++(* ram_style = "distributed" *) reg [22:0] xl_w0 [0:7];
++(* ram_style = "distributed" *) reg [22:0] xl_w1 [0:7];
++(* ram_style = "distributed" *) reg [22:0] xl_w2 [0:7];
++(* ram_style = "distributed" *) reg [22:0] xl_w3 [0:7];
++
++reg [3:0] valid [0:7];      // [set][way]
++reg [2:0] plru  [0:7];      // as in paging_tlb
++
++// ---------------------------------------------------------------- registered lookup
++wire [2:0]  lookup_set = linear_addr[14:12];
++wire [16:0] lookup_tag = linear_addr[31:15];
++wire [3:0]  lookup_valid = valid[lookup_set];
++
++wire hit0 = lookup_valid[0] && (tag_w0[lookup_set] == lookup_tag);
++wire hit1 = lookup_valid[1] && (tag_w1[lookup_set] == lookup_tag);
++wire hit2 = lookup_valid[2] && (tag_w2[lookup_set] == lookup_tag);
++wire hit3 = lookup_valid[3] && (tag_w3[lookup_set] == lookup_tag);
++
++wire [1:0] hit_way = hit0 ? 2'd0 : hit1 ? 2'd1 : hit2 ? 2'd2 : hit3 ? 2'd3 : 2'd0;
++
++wire [22:0] lookup_xl0 = xl_w0[lookup_set];
++wire [22:0] lookup_xl1 = xl_w1[lookup_set];
++wire [22:0] lookup_xl2 = xl_w2[lookup_set];
++wire [22:0] lookup_xl3 = xl_w3[lookup_set];
++
++// ---------------------------------------------------------------- live lookup
++// One copy of the live address per way, as in paging_tlb (it is a very
++// high-fanout net on the core's slowest path).
++(* keep *) wire [31:0] lal_w0 = linear_addr_live;
++(* keep *) wire [31:0] lal_w1 = linear_addr_live;
++(* keep *) wire [31:0] lal_w2 = linear_addr_live;
++(* keep *) wire [31:0] lal_w3 = linear_addr_live;
++
++wire live_hit0 = valid[lal_w0[14:12]][0] && (tag_w0[lal_w0[14:12]] == lal_w0[31:15]);
++wire live_hit1 = valid[lal_w1[14:12]][1] && (tag_w1[lal_w1[14:12]] == lal_w1[31:15]);
++wire live_hit2 = valid[lal_w2[14:12]][2] && (tag_w2[lal_w2[14:12]] == lal_w2[31:15]);
++wire live_hit3 = valid[lal_w3[14:12]][3] && (tag_w3[lal_w3[14:12]] == lal_w3[31:15]);
++
++wire [1:0] live_hit_way = live_hit0 ? 2'd0 : live_hit1 ? 2'd1 :
++                          live_hit2 ? 2'd2 : live_hit3 ? 2'd3 : 2'd0;
++
++wire [22:0] live_xl0 = xl_w0[lal_w0[14:12]];
++wire [22:0] live_xl1 = xl_w1[lal_w1[14:12]];
++wire [22:0] live_xl2 = xl_w2[lal_w2[14:12]];
++wire [22:0] live_xl3 = xl_w3[lal_w3[14:12]];
++
++// ---------------------------------------------------------------- outputs
++always_comb begin : lookup_out
++    reg [22:0] xl;
++    hit = hit0 | hit1 | hit2 | hit3;
++    case (hit_way)
++        2'd0: xl = lookup_xl0;
++        2'd1: xl = lookup_xl1;
++        2'd2: xl = lookup_xl2;
++        default: xl = lookup_xl3;
++    endcase
++    physical_addr = {xl[19:0], linear_addr[11:0]};
++    writable = xl[20];
++    user = xl[21];
++    dirty = xl[22];
++    if (!hit) begin
++        physical_addr = linear_addr;
++        writable = 1'b1;
++        user = 1'b0;
++        dirty = 1'b0;
++    end
++end
++
++always_comb begin : live_out
++    reg [22:0] xl;
++    reg [11:0] off;
++    live_hit = live_hit0 | live_hit1 | live_hit2 | live_hit3;
++    case (live_hit_way)
++        2'd0: begin xl = live_xl0; off = lal_w0[11:0]; end
++        2'd1: begin xl = live_xl1; off = lal_w1[11:0]; end
++        2'd2: begin xl = live_xl2; off = lal_w2[11:0]; end
++        default: begin xl = live_xl3; off = lal_w3[11:0]; end
++    endcase
++    live_physical_addr = {xl[19:0], off};
++    live_writable = xl[20];
++    live_user = xl[21];
++    live_dirty = xl[22];
++    if (!live_hit) begin
++        live_physical_addr = linear_addr_live;
++        live_writable = 1'b1;
++        live_user = 1'b0;
++        live_dirty = 1'b0;
++    end
++end
++
++// ---------------------------------------------------------------- update
++wire [2:0]  update_set = update_vpn[2:0];
++wire [16:0] update_tag = update_vpn[19:3];
++wire [2:0]  update_plru = plru[update_set];
++wire [3:0]  update_valid_set = valid[update_set];
++
++// An entry already holding this VPN is updated in place (see paging_tlb).
++wire match0 = update_valid_set[0] && (tag_w0[update_set] == update_tag);
++wire match1 = update_valid_set[1] && (tag_w1[update_set] == update_tag);
++wire match2 = update_valid_set[2] && (tag_w2[update_set] == update_tag);
++wire match3 = update_valid_set[3] && (tag_w3[update_set] == update_tag);
++
++wire [1:0] victim_way = match0 ? 2'd0 :
++                        match1 ? 2'd1 :
++                        match2 ? 2'd2 :
++                        match3 ? 2'd3 :
++                        update_plru[0] ? (update_plru[2] ? 2'd3 : 2'd2) :
++                                          (update_plru[1] ? 2'd1 : 2'd0);
++
++// The RAMs have no reset; an entry only counts once its valid bit is set, and
++// the valid bit is only set together with the write. A write in the same
++// cycle as a CR3 write leaves its valid bit clear, as in paging_tlb.
++wire [22:0] update_xl = {update_dirty, update_user, update_writable, update_pfn};
++
++always_ff @(posedge clk) begin
++    if (update_valid) begin
++        case (victim_way)
++            2'd0: begin tag_w0[update_set] <= update_tag; xl_w0[update_set] <= update_xl; end
++            2'd1: begin tag_w1[update_set] <= update_tag; xl_w1[update_set] <= update_xl; end
++            2'd2: begin tag_w2[update_set] <= update_tag; xl_w2[update_set] <= update_xl; end
++            default: begin tag_w3[update_set] <= update_tag; xl_w3[update_set] <= update_xl; end
++        endcase
++    end
++end
++
++localparam bit TRACE_PAGING_EN = 1'b0;
++
++integer s;
++always_ff @(posedge clk or negedge reset_n) begin
++    if (!reset_n) begin
++        for (s = 0; s < 8; s = s + 1) begin
++            valid[s] <= 4'b0000;
++            plru[s] <= 3'b000;
++        end
++    end else if (invalidate_all) begin
++        for (s = 0; s < 8; s = s + 1) begin
++            valid[s] <= 4'b0000;
++            plru[s] <= 3'b000;
++        end
++    end else begin
++        if (hit) begin
++            case (hit_way)
++                2'd0: begin plru[lookup_set][0] <= 1'b1; plru[lookup_set][1] <= 1'b1; end
++                2'd1: begin plru[lookup_set][0] <= 1'b1; plru[lookup_set][1] <= 1'b0; end
++                2'd2: begin plru[lookup_set][0] <= 1'b0; plru[lookup_set][2] <= 1'b1; end
++                2'd3: begin plru[lookup_set][0] <= 1'b0; plru[lookup_set][2] <= 1'b0; end
++            endcase
++        end
++
++        if (update_valid) begin
++            valid[update_set][victim_way] <= 1'b1;
++            case (victim_way)
++                2'd0: begin plru[update_set][0] <= 1'b1; plru[update_set][1] <= 1'b1; end
++                2'd1: begin plru[update_set][0] <= 1'b1; plru[update_set][1] <= 1'b0; end
++                2'd2: begin plru[update_set][0] <= 1'b0; plru[update_set][2] <= 1'b1; end
++                default: begin plru[update_set][0] <= 1'b0; plru[update_set][2] <= 1'b0; end
++            endcase
++
++            // synthesis translate_off
++            if (TRACE_PAGING_EN)
++                $display("TLB UPDATE: vpn=%05x pfn=%05x writable=%b user=%b set=%0d victim_way=%0d",
++                         update_vpn, update_pfn, update_writable, update_user, update_set, victim_way);
++            // synthesis translate_on
++        end
++    end
++end
++
++endmodule
+diff --git a/paging_unit.sv b/paging_unit.sv
+index bda1e49..4f62739 100644
+--- a/paging_unit.sv
++++ b/paging_unit.sv
+@@ -16,6 +16,9 @@
+ 
+ module paging_unit
+     import z386_pkg::*;
++#(
++    parameter TLB_LUTRAM = 0    // 1 = paging_tlb_lr (entries in LUT RAM), 0 = paging_tlb
++)
+ (
+     input               clk,
+     input               reset_n,
+@@ -187,30 +190,57 @@ wire idle_mem_precheck = s_idle && mem_req_precheck && !mem_servicing;
+ // logic into the icache launch path.
+ wire idle_pf_req = s_idle && pf_pending && !fast_path_pending && !mem_req_upcoming;
+ 
+-paging_tlb tlb_inst (
+-    .clk            (clk),
+-    .reset_n        (reset_n),
+-    .linear_addr    (tlb_lookup_addr),
+-    .hit            (tlb_hit),
+-    .physical_addr  (tlb_physical_addr),
+-    .writable       (tlb_writable),
+-    .user           (tlb_user),
+-    .dirty          (tlb_dirty),
+-    .linear_addr_live(linear_addr),       // same registered linear -> seg-adder off the live-TLB cone
+-    .live_hit       (live_tlb_hit),
+-    .live_physical_addr(live_tlb_physical),
+-    .live_writable  (live_tlb_writable),
+-    .live_user      (live_tlb_user),
+-    .live_dirty     (live_tlb_dirty),
+-    .update_valid   (tlb_update_valid),
+-    .update_vpn     (tlb_update_vpn),
+-    .update_pfn     (tlb_update_pfn),
+-    .update_writable(tlb_update_writable),
+-    .update_user    (tlb_update_user),
+-    .update_dirty   (tlb_update_dirty),
+-    .update_accessed(tlb_update_accessed),
+-    .invalidate_all (cr3_write)
+-);
++generate if (TLB_LUTRAM) begin : g_tlb_lr
++    paging_tlb_lr tlb_inst (
++        .clk            (clk),
++        .reset_n        (reset_n),
++        .linear_addr    (tlb_lookup_addr),
++        .hit            (tlb_hit),
++        .physical_addr  (tlb_physical_addr),
++        .writable       (tlb_writable),
++        .user           (tlb_user),
++        .dirty          (tlb_dirty),
++        .linear_addr_live(linear_addr),       // same registered linear -> seg-adder off the live-TLB cone
++        .live_hit       (live_tlb_hit),
++        .live_physical_addr(live_tlb_physical),
++        .live_writable  (live_tlb_writable),
++        .live_user      (live_tlb_user),
++        .live_dirty     (live_tlb_dirty),
++        .update_valid   (tlb_update_valid),
++        .update_vpn     (tlb_update_vpn),
++        .update_pfn     (tlb_update_pfn),
++        .update_writable(tlb_update_writable),
++        .update_user    (tlb_update_user),
++        .update_dirty   (tlb_update_dirty),
++        .update_accessed(tlb_update_accessed),
++        .invalidate_all (cr3_write)
++    );
++end else begin : g_tlb
++    paging_tlb tlb_inst (
++        .clk            (clk),
++        .reset_n        (reset_n),
++        .linear_addr    (tlb_lookup_addr),
++        .hit            (tlb_hit),
++        .physical_addr  (tlb_physical_addr),
++        .writable       (tlb_writable),
++        .user           (tlb_user),
++        .dirty          (tlb_dirty),
++        .linear_addr_live(linear_addr),       // same registered linear -> seg-adder off the live-TLB cone
++        .live_hit       (live_tlb_hit),
++        .live_physical_addr(live_tlb_physical),
++        .live_writable  (live_tlb_writable),
++        .live_user      (live_tlb_user),
++        .live_dirty     (live_tlb_dirty),
++        .update_valid   (tlb_update_valid),
++        .update_vpn     (tlb_update_vpn),
++        .update_pfn     (tlb_update_pfn),
++        .update_writable(tlb_update_writable),
++        .update_user    (tlb_update_user),
++        .update_dirty   (tlb_update_dirty),
++        .update_accessed(tlb_update_accessed),
++        .invalidate_all (cr3_write)
++    );
++end endgenerate
+ 
+ //=============================================================================
+ // Page Walker Interface
+diff --git a/tests/Makefile b/tests/Makefile
+index 61ad551..da43fc0 100644
+--- a/tests/Makefile
++++ b/tests/Makefile
+@@ -12,7 +12,7 @@ VERILATOR := verilator
+ # Currently z386.sv uses inline code; uncomment modules below when integrating.
+ RTL_SRCS := $(Z386_DIR)/z386_pkg.sv $(Z386_DIR)/z386.sv $(Z386_DIR)/decoder.sv \
+ 			$(Z386_DIR)/alu.sv $(Z386_DIR)/biu.sv $(Z386_DIR)/prefetch.sv \
+-			$(Z386_DIR)/paging_unit.sv $(Z386_DIR)/paging_tlb.sv $(Z386_DIR)/paging_walker.sv \
++			$(Z386_DIR)/paging_unit.sv $(Z386_DIR)/paging_tlb.sv $(Z386_DIR)/paging_tlb_lr.sv $(Z386_DIR)/paging_walker.sv \
+ 			$(Z386_DIR)/l1_cache.sv $(Z386_DIR)/l1_icache.sv \
+ 			$(Z386_DIR)/dsp_mul.sv $(Z386_DIR)/protection.sv $(Z386_DIR)/segmentation_unit.sv
+ # Optional modules (not yet integrated):
+@@ -40,7 +40,7 @@ TB_PROT_SRCS := tb_protected_mode.sv
+ CPP_PROT_SRCS := sim_main_protected_mode.cpp
+ 
+ # Targets
+-.PHONY: all build test-simple test-protected clean help
++.PHONY: all build test-simple test-protected test-tlb-equiv clean help
+ 
+ all: build
+ 
+@@ -50,17 +50,25 @@ build: obj_dir/Vtb_z386 obj_dir/Vtb_protected_mode
+ obj_dir/Vtb_z386: $(RTL_SRCS) $(TB_SRCS) $(CPP_SRCS)
+ 	@echo "Building z386 testbench with Verilator..."
+ 	cp -f ../*.hex .
+-	$(VERILATOR) $(VFLAGS) --top-module tb_z386 $(TB_SRCS) $(RTL_SRCS) $(CPP_SRCS)
++	$(VERILATOR) $(VFLAGS) --top-module tb_z386 $(RTL_SRCS) $(TB_SRCS) $(CPP_SRCS)
+ 	@echo "Build complete: obj_dir/Vtb_z386"
+ 
+ obj_dir/Vtb_protected_mode: $(RTL_SRCS) $(TB_PROT_SRCS) $(CPP_PROT_SRCS)
+ 	@echo "Building protected mode testbench with Verilator..."
+ 	cp -f ../*.hex .
+-	$(VERILATOR) $(VFLAGS) --top-module tb_protected_mode $(TB_PROT_SRCS) $(RTL_SRCS) $(CPP_PROT_SRCS)
++	$(VERILATOR) $(VFLAGS) --top-module tb_protected_mode $(RTL_SRCS) $(TB_PROT_SRCS) $(CPP_PROT_SRCS)
+ 	@echo "Build complete: obj_dir/Vtb_protected_mode"
+ 
+ test: test-simple
+ 
++# paging_tlb_lr against paging_tlb, 2M random cycles each with a large and a small VPN pool
++obj_dir/Vtb_tlb_equiv: $(Z386_DIR)/z386_pkg.sv $(Z386_DIR)/paging_tlb.sv $(Z386_DIR)/paging_tlb_lr.sv tb_tlb_equiv.sv
++	$(VERILATOR) --binary --timing -O2 -Wno-fatal -Wno-lint -Wno-style -Wno-WIDTH --top-module tb_tlb_equiv $^ -o Vtb_tlb_equiv
++
++test-tlb-equiv: obj_dir/Vtb_tlb_equiv
++	./obj_dir/Vtb_tlb_equiv
++	./obj_dir/Vtb_tlb_equiv +small
++
+ # Run tests
+ test-simple: build
+ 	@echo "Running z386 simple instruction tests..."
+diff --git a/tests/dhrystone/run_dhrystone.py b/tests/dhrystone/run_dhrystone.py
+index e1b3e44..5c91334 100755
+--- a/tests/dhrystone/run_dhrystone.py
++++ b/tests/dhrystone/run_dhrystone.py
+@@ -33,6 +33,7 @@ COMMON_RTL = [
+     "biu.sv",
+     "paging_unit.sv",
+     "paging_tlb.sv",
++    "paging_tlb_lr.sv",
+     "paging_walker.sv",
+     "dsp_mul.sv",
+     "protection.sv",
+diff --git a/tests/tb_tlb_equiv.sv b/tests/tb_tlb_equiv.sv
+new file mode 100644
+index 0000000..910396e
+--- /dev/null
++++ b/tests/tb_tlb_equiv.sv
+@@ -0,0 +1,55 @@
++// Random lockstep comparison of paging_tlb (flip-flops) and paging_tlb_lr (LUT RAM).
++// make test-tlb-equiv; add +small for a small VPN pool (high hit rate).
++module tb_tlb_equiv;
++  import z386_pkg::*;
++  reg clk = 0, reset_n = 0;
++  reg [31:0] la, lal;
++  reg upd, wr, us, dt, acc, inv;
++  reg [19:0] vpn, pfn;
++  wire h_a, w_a, u_a, d_a, lh_a, lw_a, lu_a, ld_a;
++  wire h_b, w_b, u_b, d_b, lh_b, lw_b, lu_b, ld_b;
++  wire [31:0] pa_a, lpa_a, pa_b, lpa_b;
++  paging_tlb a(.clk, .reset_n, .linear_addr(la), .hit(h_a), .physical_addr(pa_a), .writable(w_a), .user(u_a), .dirty(d_a),
++    .linear_addr_live(lal), .live_hit(lh_a), .live_physical_addr(lpa_a), .live_writable(lw_a), .live_user(lu_a), .live_dirty(ld_a),
++    .update_valid(upd), .update_vpn(vpn), .update_pfn(pfn), .update_writable(wr), .update_user(us), .update_dirty(dt),
++    .update_accessed(acc), .invalidate_all(inv));
++  paging_tlb_lr b(.clk, .reset_n, .linear_addr(la), .hit(h_b), .physical_addr(pa_b), .writable(w_b), .user(u_b), .dirty(d_b),
++    .linear_addr_live(lal), .live_hit(lh_b), .live_physical_addr(lpa_b), .live_writable(lw_b), .live_user(lu_b), .live_dirty(ld_b),
++    .update_valid(upd), .update_vpn(vpn), .update_pfn(pfn), .update_writable(wr), .update_user(us), .update_dirty(dt),
++    .update_accessed(acc), .invalidate_all(inv));
++  bit tiny = 0;
++  initial tiny = $test$plusargs("small");
++  // Small VPN pool so lookups hit often and sets fill up.
++  function automatic [19:0] rvpn();
++    if (tiny) rvpn = {14'($urandom % 2), 3'($urandom % 3), 3'($urandom)};
++    else rvpn = {($urandom % 6) == 0 ? 14'($urandom) : 14'($urandom % 5), 3'($urandom), 3'($urandom)};
++  endfunction
++  int errors = 0, hits = 0, lhits = 0, n;
++  always #5 clk = !clk;
++  initial begin
++    la = 0; lal = 0; upd = 0; inv = 0; vpn = 0; pfn = 0; wr = 0; us = 0; dt = 0; acc = 0;
++    repeat (3) @(posedge clk);
++    reset_n = 1;
++    for (n = 0; n < 2000000; n++) begin
++      @(negedge clk);
++      // compare outputs for the inputs applied this cycle
++      if ({h_a, w_a, u_a, d_a, pa_a} !== {h_b, w_b, u_b, d_b, pa_b} ||
++          {lh_a, lw_a, lu_a, ld_a, lpa_a} !== {lh_b, lw_b, lu_b, ld_b, lpa_b}) begin
++        if (errors < 10) $display("MISMATCH n=%0d la=%h a=%b %h b=%b %h | lal=%h a=%b %h b=%b %h", n, la,
++          h_a, pa_a, h_b, pa_b, lal, lh_a, lpa_a, lh_b, lpa_b);
++        errors++;
++      end
++      hits += h_a; lhits += lh_a;
++      // next inputs
++      la  = {rvpn(), 12'($urandom)};
++      lal = {rvpn(), 12'($urandom)};
++      upd = ($urandom % 3) == 0;
++      vpn = rvpn(); pfn = 20'($urandom);
++      wr = $urandom; us = $urandom; dt = $urandom; acc = $urandom;
++      inv = ($urandom % 5000) == 0;
++      if (($urandom % 200000) == 0) begin reset_n = 0; @(negedge clk); reset_n = 1; end
++    end
++    $display("RESULT: %0d cycles, %0d hits, %0d live hits, %0d mismatches", n, hits, lhits, errors);
++    $finish;
++  end
++endmodule
+diff --git a/z386.sv b/z386.sv
+index 6f33ee4..85ac42e 100644
+--- a/z386.sv
++++ b/z386.sv
+@@ -17,7 +17,8 @@ module z386
+ #(
+     parameter PROTECT_UMA_ROM = 0,
+     parameter DCACHE_SET_BITS = 8,   // dcache size: 8 = 16KB, 7 = 8KB
+-    parameter ICACHE_SET_BITS = 8    // icache size: 8 = 16KB, 7 = 8KB
++    parameter ICACHE_SET_BITS = 8,   // icache size: 8 = 16KB, 7 = 8KB
++    parameter TLB_LUTRAM = 0         // 1: TLB entries in LUT RAM (paging_tlb_lr), same behaviour
+ )
+ (
+     input              clk,
+@@ -845,7 +846,9 @@ wire        paging_is_write_access = uc_is_write || uc_is_check_write;
+ wire        mem_ea_read = i_first && instr_ind_is_ea;
+ 
+ // Paging unit instantiation
+-paging_unit paging_inst (
++paging_unit #(
++    .TLB_LUTRAM(TLB_LUTRAM)
++) paging_inst (
+     .clk                (clk),
+     .reset_n            (reset_n),
+     .cr0                (CR0),
+-- 
+2.43.0
+

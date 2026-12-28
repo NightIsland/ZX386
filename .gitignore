@@ -1,0 +1,23 @@
+# Not licensed for publishing (see README.md)
+rtl/z386/ucode.hex
+rtl/z386/ucode_base.hex
+rtl/soc/main_memory.sv
+rtl/soc/iobus_adapter.sv
+rtl/soc/pic_inta_bridge.sv
+
+# Games, disk images, builds and packages
+/disks/
+/build/
+/release/
+/Resources/
+/clockInfo.txt
+*.img
+*.bit
+
+# Tool output
+.Xil/
+*.jou
+*.log
+sim/**/obj_*/
+__pycache__/
+.DS_Store
