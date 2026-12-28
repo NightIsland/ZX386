@@ -44,14 +44,36 @@ happen in the stock build too).
 
 ## Files that are not in this repository
 
-Five files the build needs are left out, because their licences don't allow (or don't
-say they allow) publishing them. Without them neither the Vivado build nor the
-simulations run.
+Five files are left out, because their licences don't allow (or don't say they allow)
+publishing them here. Neither the Vivado build nor the system simulation runs without
+the first four. To build ZX386, put your own copies or replacements at these paths
+(`.gitignore` already covers them).
 
-| File | Why |
-|---|---|
-| `rtl/z386/ucode.hex`, `rtl/z386/ucode_base.hex` | Intel's original 386 microcode, recovered from the chip; excluded from z386's Apache licence. z386's own repository has `ucode.hex` at its top level |
-| `rtl/soc/main_memory.sv`, `rtl/soc/iobus_adapter.sv`, `rtl/soc/pic_inta_bridge.sv` | From z486_MiSTer (nand2mario), which has no licence; permission not yet asked |
+| File | What it does | Where ours came from |
+|---|---|---|
+| `rtl/z386/ucode.hex` | The CPU's microcode: Intel's original 386 microcode, recovered from the chip. Loaded by `rtl/z386/ucode_rom.sv` | [z386](https://github.com/nand2mario/z386) at `fea015c`, `ucode.hex`, unchanged. Excluded from z386's Apache licence |
+| `rtl/soc/main_memory.sv` | Splits CPU memory accesses between RAM and the VGA window | [z486_MiSTer](https://github.com/nand2mario/z486_MiSTer) at `84d4563`, `src/memory/main_memory.sv`, plus `rtl/zx386-main_memory.patch` |
+| `rtl/soc/iobus_adapter.sv` | Turns the CPU's 1 to 4 byte I/O cycles into single-byte ones for the peripherals | z486_MiSTer at `84d4563`, `src/iobus_adapter.sv`, unchanged |
+| `rtl/soc/pic_inta_bridge.sv` | Passes interrupts from the PIC to the CPU and answers its interrupt acknowledge cycles | z486_MiSTer at `84d4563`, `src/pic_inta_bridge.sv`, unchanged |
+| `rtl/z386/ucode_base.hex` | A second version of the microcode that comes with z386. ZX386 doesn't use it | z386 at `fea015c`, `ucode_base.hex`, unchanged |
+
+z486_MiSTer has no licence at the moment. Its author, nand2mario, has been asked about
+these three files, and they will be added here if that is allowed.
+
+If you write your own replacements:
+
+- `ucode.hex` is 2,560 lines, each one 37-bit microcode word in hex. The rest of the CPU
+  is built around Intel's word layout and entry points (`rtl/z386/ucode_rom.sv`,
+  `rtl/z386/pla_entry.svh`), so different microcode has to keep to those.
+- For the three `.sv` files, `rtl/soc/zx386_system.sv` shows every port that ZX386
+  connects and the parameters it sets. Later versions of the z486_MiSTer files have
+  changed and haven't been tried here.
+
+The patch for `main_memory.sv` adds the `RAM_TOP` and `EXT_VGA` parameters, because
+ZX386 keeps the VGA's memory in the SRAM. To apply it to the original file, from the top
+folder:
+
+    patch rtl/soc/main_memory.sv rtl/zx386-main_memory.patch
 
 Built bitstreams contain the microcode, so they are not here either. The setup disk
 image is not included, but `sw/hdd/mkhdd.py` makes it (see `sw/hdd/README.md`).

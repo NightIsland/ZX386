@@ -1,0 +1,28 @@
+--- a/main_memory.sv
++++ b/main_memory.sv
+@@ -3,0 +4,2 @@
++    parameter [31:0] RAM_TOP = 32'd0,
++    parameter        EXT_VGA = 1'b0,   // ZX386: VGA planes in external memory; wait on vga_ext_busy / vga_ext_read_done   // ZX386: nonzero = RAM decodes below this byte address (overrides ram_size)
+@@ -55,0 +58,2 @@
++    input             vga_ext_busy,      // EXT_VGA: host access in flight
++    input             vga_ext_read_done, // EXT_VGA: vga_readdata valid
+@@ -93,0 +98 @@
++        (RAM_TOP != 32'd0) ? (address < RAM_TOP) :
+@@ -205 +210,3 @@
+-wire can_launch_wr = (state == IDLE) ||
++// EXT_VGA: hold VGA host strobes while the previous one is still in flight.
++wire vga_ext_hold = EXT_VGA && (vga_ext_busy || vga_write || vga_write_dword || vga_read);
++wire can_launch_wr = !vga_ext_hold && ((state == IDLE) ||
+@@ -207 +214 @@
+-                     ((state == VGA_WRITE) && (vga_be == 3'd0));
++                     ((state == VGA_WRITE) && (vga_be == 3'd0)));
+@@ -381 +388 @@
+-                end else if (cpu_valid && vga_rgn && !cpu_write) begin
++                end else if (cpu_valid && vga_rgn && !cpu_write && !vga_ext_hold) begin
+@@ -493 +500 @@
+-                if (!vga_read) begin
++                if (EXT_VGA ? vga_ext_read_done : !vga_read) begin
+@@ -512,0 +520 @@
++                    if (!vga_ext_hold) begin
+@@ -517,0 +526 @@
++                    end
