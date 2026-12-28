@@ -57,8 +57,7 @@ the first four. To build ZX386, put your own copies or replacements at these pat
 | `rtl/soc/pic_inta_bridge.sv` | Passes interrupts from the PIC to the CPU and answers its interrupt acknowledge cycles | z486_MiSTer at `84d4563`, `src/pic_inta_bridge.sv`, unchanged |
 | `rtl/z386/ucode_base.hex` | A second version of the microcode that comes with z386. ZX386 doesn't use it | z386 at `fea015c`, `ucode_base.hex`, unchanged |
 
-z486_MiSTer has no licence at the moment. Its author, nand2mario, has been asked about
-these three files, and they will be added here if that is allowed.
+z486_MiSTer has no licence, so its three files are not included here.
 
 If you write your own replacements:
 
