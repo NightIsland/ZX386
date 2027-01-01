@@ -38,7 +38,7 @@ module tb_cache #(parameter IREG = 0);
             srcd <= dmr; ba <= pa(dmr ? dma : ima); left <= dmr ? dmbc : imbc; busy <= $urandom_range(5);
         end else if (busy != 0) busy <= busy - 1;
         else if (left != 0 && $urandom_range(1)) begin
-            mq <= mem[ba >> 2]; ba <= ba + 4; left <= left - 1;
+            mq <= mem[ba >> 2]; ba <= {ba[31:4], ba[3:0] + 4'd4}; left <= left - 1;
             if (srcd) dmrv <= 1; else imrv <= 1;
         end
     end

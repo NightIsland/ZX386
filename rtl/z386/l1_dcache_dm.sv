@@ -3,7 +3,7 @@
 // Same CPU-side contract as l1_cache / l1_dcache_nc: a read hit accepted in
 // cycle N answers in N+1; a write is posted when accepted. 16-byte lines,
 // 2^SET_BITS lines. One way, so there is no way multiplexer and no
-// replacement state: the logic is a tag compare, a 4-entry write FIFO (LUT
+// replacement state: the logic is a tag compare, a 16-entry write FIFO (LUT
 // RAM) and a small state machine.
 //   * Reads that miss fill the whole line with a 4-DWORD burst; the wanted
 //     DWORD goes to the CPU as it arrives.
@@ -73,6 +73,7 @@ wire hit    = cacheable && q_tag == {1'b1, rpa[21:SET_MSB+1]};
 reg [SET_BITS-1:0] init_set;
 reg [1:0] fcnt;
 reg       fill;                                       // line fill (not a single uncached read)
+wire      flast = fcnt == rpa[3:2] - 2'd1;
 wire      fill_we = state == S_MEM && fill && mem_resp_valid;
 wire      upd_we  = state == S_LOOK && rw && hit && !is_rom;
 
@@ -87,25 +88,25 @@ always_ff @(posedge clk) begin
     q_data <= data[d_addr];
 end
 wire [SET_BITS-1:0] t_addr = ready_r ? cpu_addr[SET_MSB:4] : state == S_INIT ? init_set : rpa[SET_MSB:4];
-wire       t_we = state == S_INIT || (fill_we && fcnt == 2'd3);
+wire       t_we = state == S_INIT || (fill_we && flast);
 always @(posedge clk) begin
     if (t_we) tags[t_addr] <= state == S_INIT ? '0 : {1'b1, rpa[21:SET_MSB+1]};
     q_tag <= tags[t_addr];
 end
 
-// Write FIFO: 4 entries
-(* ram_style = "distributed" *) reg [65:0] wq [0:3];  // {addr[31:2], be, data}
-reg [1:0] wh, wt;
-reg [2:0] wn;
+// Write FIFO: 16 entries
+(* ram_style = "distributed" *) reg [65:0] wq [0:15];  // {addr[31:2], be, data}
+reg [3:0] wh, wt;
+reg [4:0] wn;
 wire wpush = accept && cpu_write;
 wire wpop  = mem_valid && mem_write && mem_ready;
 wire [65:0] wo = wq[wh];
 always_ff @(posedge clk) if (wpush) wq[wt] <= {cpu_addr[31:2], cpu_be, cpu_din};
 
 reg rd_req;                                           // read request waiting for memory
-assign mem_valid      = wn != 3'd0 || rd_req;
-assign mem_write      = wn != 3'd0;
-assign mem_addr       = mem_write ? {wo[65:36], 2'b00} : {rpa[31:4], fill ? 4'h0 : rpa[3:0]};
+assign mem_valid      = wn != 5'd0 || rd_req;
+assign mem_write      = wn != 5'd0;
+assign mem_addr       = mem_write ? {wo[65:36], 2'b00} : {rpa[31:2], fill ? 2'd0 : rpa[1:0]};
 assign mem_be         = mem_write ? wo[35:32] : fill ? 4'hF : rbe;
 assign mem_din        = wo[31:0];
 assign mem_burstcount = (!mem_write && fill) ? 8'd4 : 8'd1;
@@ -117,7 +118,7 @@ assign cpu_ready      = ready_r;
 assign cpu_resp_valid = rd_hit || word_now;
 assign cpu_dout       = state == S_LOOK ? q_data : mem_dout;
 
-wire [2:0] wn_next = wn + {2'b0, wpush} - {2'b0, wpop};
+wire [4:0] wn_next = wn + {4'b0, wpush} - {4'b0, wpop};
 always_ff @(posedge clk) begin
     if (reset) begin
         state <= S_INIT; init_set <= '0; ready_r <= 1'b0;
@@ -137,11 +138,11 @@ always_ff @(posedge clk) begin
         end
         S_IDLE:
             if (accept) begin ready_r <= 1'b0; state <= S_LOOK; end
-            else ready_r <= wn_next < 3'd4;
+            else ready_r <= wn_next < 5'd16;
         S_LOOK: begin
-            fcnt <= 2'd0; answered <= 1'b0;
+            fcnt <= rpa[3:2]; answered <= 1'b0;
             if (rw || hit) begin
-                state <= S_IDLE; ready_r <= wn_next < 3'd4;
+                state <= S_IDLE; ready_r <= wn_next < 5'd16;
             end else begin
                 fill <= cacheable; rd_req <= 1'b1; state <= S_MEM;
             end
@@ -151,7 +152,7 @@ always_ff @(posedge clk) begin
             if (word_now) answered <= 1'b1;
             if (mem_resp_valid) begin
                 fcnt <= fcnt + 1'b1;
-                if (!fill || fcnt == 2'd3) begin state <= S_IDLE; ready_r <= wn_next < 3'd4; end
+                if (!fill || flast) begin state <= S_IDLE; ready_r <= wn_next < 5'd16; end
             end
         end
         endcase

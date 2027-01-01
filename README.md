@@ -69,7 +69,8 @@ If you write your own replacements:
   changed and haven't been tried here.
 
 The patch for `main_memory.sv` adds the `RAM_TOP` and `EXT_VGA` parameters, because
-ZX386 keeps the VGA's memory in the SRAM. To apply it to the original file, from the top
+ZX386 keeps the VGA's memory in the SRAM. It also stops a VGA write being lost when its
+queue is full. To apply it to the original file, from the top
 folder:
 
     patch rtl/soc/main_memory.sv rtl/zx386-main_memory.patch

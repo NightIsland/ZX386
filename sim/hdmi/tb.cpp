@@ -188,7 +188,7 @@ int main(int argc, char **argv) {
 					if (hb[0] == 0x82) {
 						avi_in_frame++;
 						if (hb[1] != 2 || len != 13) FAIL("AVI version/length");
-						if (pb[1] != 0x10 || pb[2] != 0x18 || pb[3] != 0x08 || pb[4] != 1 || pb[5])
+						if (pb[1] != 0x12 || pb[2] != 0x18 || pb[3] != 0x08 || pb[4] != 1 || pb[5])
 							FAIL("AVI fields %02x %02x %02x VIC %d", pb[1], pb[2], pb[3], pb[4]);
 					} else {
 						aif_in_frame++;

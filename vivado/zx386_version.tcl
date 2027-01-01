@@ -11,7 +11,7 @@
 # UserID as written (1.10 is 0110, not 010A); a missing fourth group is 00.
 # zx386_build.tcl sources this before write_bitstream. Changing it needs only
 # a new bitstream, not a new synthesis or implementation run.
-set zx386_version 0.05.01
+set zx386_version 0.06.00
 
 proc zx386_userid {ver} {
     set g [split $ver .]

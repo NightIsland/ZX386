@@ -31,7 +31,7 @@ change the name once the core is flashed.
 From TBBLUE.FW 1.48 the firmware reads the core's version from the UserID in
 field a and uses it to decide whether `core3.bit` on the card is an update for
 the core in Flash. The version is set in one place, `vivado/zx386_version.tcl`
-(`set zx386_version 0.05.00`, which is UserID `00050000`); the build sets
+(`set zx386_version 0.06.00`, which is UserID `00060000`); the build sets
 Vivado's `BITSTREAM.CONFIG.USERID` from it and writes it into `core3.bit`.
 **Raise it for every release** (e.g. `0.02.00`, or `0.01.00.01` for a quick
 fix): two different builds with the same version can't be ordered, so the

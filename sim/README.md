@@ -55,6 +55,9 @@ Results on 18 Dec 2026 (VGA planes in SRAM, new scanout):
   MechWarrior does it (start address, wait for retrace, draw on the page now
   hidden). No frame may show red. Needs `ZX386_FORCE480=1`. With the retrace bit
   running on its own 70 Hz timing, 5 of 10 frames did.
+- `vgafix.asm` as an option ROM: long REP STOSD and REP MOVSD into planar memory,
+  write mode 3's logical functions, the CRTC index at 3B4h, and a font in block 1
+  (expect `W+3+I+F`, and a captured text frame whose character area is white).
 - `ZX386_FORCE480=1 sh sys/run.sh ...` builds the system sim with the board's
   video setting (every frame 640x480; 400-line modes centred with 40 black
   lines above and below). Without it the sim shows 400-line modes at 70 Hz.

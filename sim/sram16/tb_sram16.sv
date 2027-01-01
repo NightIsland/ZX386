@@ -34,7 +34,7 @@ module tb_sram16;
                 writes++;
             end else begin
                 for (int k = 0; k < burstcount; k++) begin
-                    reg [21:0] ba; ba = {addr[21:2] + 20'(k), 2'b00};
+                    reg [21:0] ba; ba = {addr[21:4], addr[3:2] + 2'(k), 2'b00};
                     exp_q.push_back({ref_mem[ba+3], ref_mem[ba+2], ref_mem[ba+1], ref_mem[ba]});
                 end
                 reads += burstcount;

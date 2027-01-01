@@ -30,7 +30,7 @@
 // N = 6144, CTS = 25000 gives exactly 48 kHz at 25 MHz: 1.536 samples per line,
 // so never more than two per packet. The sample goes to both channels, as
 // 16 bits at the top of 24. IEC 60958 channel status: consumer, PCM, 48 kHz.
-// AVI InfoFrame: RGB, 4:3, full range, VIC 1 (640x480p60). InfoFrames go out
+// AVI InfoFrame: RGB, 4:3, underscan, full range, VIC 1 (640x480p60). InfoFrames go out
 // once per frame, ACR every 31 lines (about 1000 per second).
 module zx386_hdmi #(
     parameter [19:0] N   = 20'd6144,
@@ -143,12 +143,15 @@ endfunction
 
 // ---------------------------------------------------------------- packets
 localparam [7:0]  VIC    = 8'd1;
-localparam [7:0]  AVI_CS = 8'h00 - (8'h82 + 8'h02 + 8'h0D + 8'h10 + 8'h18 + 8'h08 + VIC);
+// PB1: RGB, A0 (picture shape valid), S = 2 (underscan: show every pixel). Without
+// the S bits some displays crop the edges as they would for a TV picture.
+localparam [7:0]  AVI_PB1 = 8'h12;
+localparam [7:0]  AVI_CS = 8'h00 - (8'h82 + 8'h02 + 8'h0D + AVI_PB1 + 8'h18 + 8'h08 + VIC);
 localparam [7:0]  AIF_CS = 8'h00 - (8'h84 + 8'h01 + 8'h0A + 8'h01);
 localparam [55:0] ACR_SP = {N[7:0], N[15:8], 4'd0, N[19:16],
                             CTS[7:0], CTS[15:8], 4'd0, CTS[19:16], 8'h00};
-// PB0 checksum, PB1 RGB + A0, PB2 4:3 same as picture, PB3 full range, PB4 VIC
-localparam [55:0] AVI_SP = {8'd0, 8'd0, VIC, 8'h08, 8'h18, 8'h10, AVI_CS};
+// PB0 checksum, PB1 above, PB2 4:3 same as picture, PB3 full range, PB4 VIC
+localparam [55:0] AVI_SP = {8'd0, 8'd0, VIC, 8'h08, 8'h18, AVI_PB1, AVI_CS};
 localparam [55:0] AIF_SP = {40'd0, 8'h01, AIF_CS};   // PB1: 2 channels
 
 reg [4:0] acr_cnt = 5'd0;

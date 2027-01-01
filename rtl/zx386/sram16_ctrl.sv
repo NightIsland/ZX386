@@ -6,7 +6,9 @@
 // CPU side: z386's memory port (memory cycles only; I/O and address decoding
 // belong to the bus fabric in front of this). One request at a time:
 //   * ready is high when idle; a request transfers on valid && ready.
-//   * Reads may burst (burstcount DWORDs from addr, incrementing). Each DWORD
+//     It is also high in a write's last clock if another write is waiting.
+//   * Reads may burst (burstcount DWORDs from addr, incrementing and wrapping
+//     within a 4-DWORD line). Each DWORD
 //     returns as a one-cycle resp_valid pulse with din.
 //   * Writes are single DWORDs with byte enables, and are posted (no response).
 //
@@ -77,11 +79,12 @@ reg [ADDR_BITS-1:0] wr_word_hi;              // address of the high half
 reg        wr_hi;                             // half being written
 reg        wr_phase;                          // 0 = first clock, 1 = second clock
 
-assign ready     = (state == S_IDLE) && !rd_inflight && reset_n;
+wire   wr_last   = state == S_WRITE && wr_phase && (wr_hi || wr_be[3:2] == 2'b00);
+assign ready     = ((state == S_IDLE) && !rd_inflight || wr_last && write && be != 4'b0000) && reset_n;
 assign sram_ce_n = 1'b0;
 
 // The next clock is the first of a write half (WE# falls mid-clock) ...
-wire next_w1 = (state == S_IDLE && valid && ready && write && be != 4'b0000) ||
+wire next_w1 = (valid && ready && write && be != 4'b0000) ||
                (state == S_WRITE && wr_phase && !wr_hi && wr_be[3:2] != 2'b00);
 // ... or the second (WE# rises mid-clock).
 wire next_w2 = (state == S_WRITE && !wr_phase);
@@ -133,7 +136,7 @@ always @(posedge clk) begin
                     sram_lb_n <= 1'b0;
                     iss_v     <= 1'b1;
                     iss_hi    <= 1'b0;
-                    rd_word   <= req_word + 1'b1;
+                    rd_word   <= {req_word[ADDR_BITS-1:3], req_word[2:0] + 3'd1};
                     rd_left   <= req_halves - 9'd1;
                     state     <= S_READ;
                 end else if (be != 4'b0000) begin
@@ -157,7 +160,7 @@ always @(posedge clk) begin
                 sram_a  <= rd_word;
                 iss_v   <= 1'b1;
                 iss_hi  <= rd_word[0];
-                rd_word <= rd_word + 1'b1;
+                rd_word <= {rd_word[ADDR_BITS-1:3], rd_word[2:0] + 3'd1};
                 rd_left <= rd_left - 9'd1;
             end else begin
                 // Keep OE# low until the last half has been captured.
@@ -176,6 +179,17 @@ always @(posedge clk) begin
                 sram_dq_o  <= wr_data[31:16];
                 sram_ub_n  <= !wr_be[3];
                 sram_lb_n  <= !wr_be[2];
+            end else if (valid && ready) begin
+                wr_data  <= wdata;
+                wr_be    <= be;
+                wr_hi    <= (be[1:0] == 2'b00);
+                wr_word_hi <= {req_word[ADDR_BITS-1:1], 1'b1};
+                wr_phase <= 1'b0;
+                sram_a     <= (be[1:0] == 2'b00) ? req_word + 1'b1 : req_word;
+                sram_dq_o  <= (be[1:0] == 2'b00) ? wdata[31:16] : wdata[15:0];
+                sram_ub_n  <= (be[1:0] == 2'b00) ? !be[3] : !be[1];
+                sram_lb_n  <= (be[1:0] == 2'b00) ? !be[2] : !be[0];
+                sram_dq_oe <= 1'b1;
             end else begin
                 sram_dq_oe <= 1'b0;
                 sram_ub_n  <= 1'b1;

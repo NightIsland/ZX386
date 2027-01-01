@@ -1021,7 +1021,7 @@ wire [7:0] host_io_read_wire =
 	(io_c_read_valid && io_address == 4'hD)                      ? { seg_rd[3:0], seg_wr[3:0] } :
 	(io_c_read_valid && io_address == 4'hE)                      ? { 4'd0, graph_io_index } :
 	(io_c_read_valid && io_address == 4'hF)                      ? host_io_read_graph :
-	(io_d_read_valid && io_address == 4'h4)                      ? { 2'b0, crtc_io_index } :
+	((io_b_read_valid || io_d_read_valid) && io_address == 4'h4) ? { 2'b0, crtc_io_index } :
 	((io_b_read_valid || io_d_read_valid) && io_address == 4'h5) ? host_io_read_crtc :
 	(io_b_read_valid || io_d_read_valid)                         ? 8'hFF :
 	                                                               8'h00; // 6'h1A (Feature Control Register)
@@ -1112,6 +1112,7 @@ end
 
 wire [7:0] host_write_set [3:0]; // one byte per plane
 wire [7:0] host_writedata [3:0]; // one byte per plane
+wire [7:0] host_write_src [3:0]; // ZX386: input of the logical function, modes 0, 2, 3
 
 // Rotate
 wire [7:0] host_writedata_rotate = (mem_writedata << (8 - graph_write_rotate)) |
@@ -1119,6 +1120,11 @@ wire [7:0] host_writedata_rotate = (mem_writedata << (8 - graph_write_rotate)) |
 
 // Bit Mask for Write Mode 3
 wire [7:0] host_write_mode_3_mask = host_writedata_rotate & graph_write_mask;
+
+// ZX386: write mode 3 goes through the same logical function as modes 0 and 2,
+// with the set/reset value as its data and the mask above as its bit mask.
+wire       host_write_mode_3 = graph_write_mode == 2'd3;
+wire [7:0] host_write_bits   = host_write_mode_3 ? host_write_mode_3_mask : graph_write_mask;
 
 genvar plane_i;
 generate
@@ -1139,21 +1145,18 @@ generate
 		                                 graph_write_enable_map[plane_i] ? {8{graph_write_set_map[plane_i]}} : // write mode 0 with    set/reset enable
 		                                                                   host_writedata_rotate;              // write mode 0 without set/reset enable
 `endif
+		assign host_write_src[plane_i] = host_write_mode_3 ? {8{graph_write_set_map[plane_i]}} : host_write_set[plane_i];
 		assign host_writedata[plane_i] = mem_write_dword ? mem_writedata_dword[8*plane_i +: 8] :
-			(~graph_write_mode[0]) ? ( // Write Mode 0, 2
+			(graph_write_mode != 2'd1) ? ( // Write Mode 0, 2, 3
 				// Logical function (ALU) and Bit Mask combined
 				// 0=Replace:                                                (input &  mask) | (latch & ~mask)
 				// 1=AND:     ((input & latch) & mask) | (latch & ~mask) <=> (input | ~mask) & latch
 				// 2=OR:      ((input | latch) & mask) | (latch & ~mask) <=> (input &  mask) | latch
 				// 3=XOR:     ((input ^ latch) & mask) | (latch & ~mask) <=> (input &  mask) ^ latch
-				(graph_write_function==2'd0) ? (host_write_set[plane_i] &  graph_write_mask) | (host_ram_reg[plane_i] & ~graph_write_mask) :
-				(graph_write_function==2'd1) ? (host_write_set[plane_i] | ~graph_write_mask) & host_ram_reg[plane_i] :
-				(graph_write_function==2'd2) ? (host_write_set[plane_i] &  graph_write_mask) | host_ram_reg[plane_i] :
-			  /*(graph_write_function==2'd3)*/ (host_write_set[plane_i] &  graph_write_mask) ^ host_ram_reg[plane_i]
-			) : (graph_write_mode==2'd3) ? ( // Write Mode 3
-				// Bit Mask
-				({8{graph_write_set_map[plane_i]}} &  host_write_mode_3_mask) |
-				            (host_ram_reg[plane_i] & ~host_write_mode_3_mask)
+				(graph_write_function==2'd0) ? (host_write_src[plane_i] &  host_write_bits) | (host_ram_reg[plane_i] & ~host_write_bits) :
+				(graph_write_function==2'd1) ? (host_write_src[plane_i] | ~host_write_bits) & host_ram_reg[plane_i] :
+				(graph_write_function==2'd2) ? (host_write_src[plane_i] &  host_write_bits) | host_ram_reg[plane_i] :
+			  /*(graph_write_function==2'd3)*/ (host_write_src[plane_i] &  host_write_bits) ^ host_ram_reg[plane_i]
 			) : /*(graph_write_mode==2'd1)*/ ( // Write Mode 1
 				// Latch Copy
 				host_ram_reg[plane_i]
@@ -1337,7 +1340,8 @@ wire [7:0] plane_ram_q [3:0];
 wire char_map_select = (memory_char_map_a != memory_char_map_b);
 
 // Attribute bit 3 selects between character sets
-wire [2:0] memory_txt_map_number = char_map_select ? (plane_ram_q[1][3] ? memory_char_map_b : memory_char_map_a) : 3'b000;
+// (ZX386: when A and B are equal, that block is shown, not block 0)
+wire [2:0] memory_txt_map_number = plane_ram_q[1][3] ? memory_char_map_b : memory_char_map_a;
 
 // Note: In 64kb mode (16kb per plane) when seq_access_256kb is not set, only character maps 0 (offset 0k) and 4 (offset 8k) are available
 wire [2:0] memory_txt_font_sel = seq_access_256kb ? memory_txt_map_number : { memory_txt_map_number[2], 2'b00 };

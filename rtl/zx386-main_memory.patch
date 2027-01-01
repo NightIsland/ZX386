@@ -8,21 +8,26 @@
 +    input             vga_ext_read_done, // EXT_VGA: vga_readdata valid
 @@ -93,0 +98 @@
 +        (RAM_TOP != 32'd0) ? (address < RAM_TOP) :
-@@ -205 +210,3 @@
+@@ -133 +138,3 @@
+-assign cpu_ready      = mem_ready | vga_accepted | vga_post_req |
++// (ZX386: mem_ready counts only for a request that went to the SRAM. The controller
++// is also ready while a VGA write waits for room in the FIFO, and that write was lost.)
++assign cpu_ready      = (mem_ready & mem_valid) | vga_accepted | vga_post_req |
+@@ -205 +212,3 @@
 -wire can_launch_wr = (state == IDLE) ||
 +// EXT_VGA: hold VGA host strobes while the previous one is still in flight.
 +wire vga_ext_hold = EXT_VGA && (vga_ext_busy || vga_write || vga_write_dword || vga_read);
 +wire can_launch_wr = !vga_ext_hold && ((state == IDLE) ||
-@@ -207 +214 @@
+@@ -207 +216 @@
 -                     ((state == VGA_WRITE) && (vga_be == 3'd0));
 +                     ((state == VGA_WRITE) && (vga_be == 3'd0)));
-@@ -381 +388 @@
+@@ -381 +390 @@
 -                end else if (cpu_valid && vga_rgn && !cpu_write) begin
 +                end else if (cpu_valid && vga_rgn && !cpu_write && !vga_ext_hold) begin
-@@ -493 +500 @@
+@@ -493 +502 @@
 -                if (!vga_read) begin
 +                if (EXT_VGA ? vga_ext_read_done : !vga_read) begin
-@@ -512,0 +520 @@
+@@ -512,0 +522 @@
 +                    if (!vga_ext_hold) begin
-@@ -517,0 +526 @@
+@@ -517,0 +528 @@
 +                    end
